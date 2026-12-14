@@ -133,23 +133,33 @@ function parsePath(path: string): string[] {
   return parts;
 }
 
-function matchRule(path: string, rules: { [key: string]: SanitizerMode }): SanitizerMode | undefined {
-  // Exact match first
-  if (rules[path]) return rules[path];
+const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
 
-  const pathParts = parsePath(path);
-
-  // Try glob patterns in rules
-  for (const ruleKey of Object.keys(rules)) {
-    const ruleParts = parsePath(ruleKey);
-
-    if (isWildcardMatch(pathParts, ruleParts, pathParts)) {
-      return rules[ruleKey];
-    }
+// Assigns like `target[key] = value`, but keeps "__proto__" an own data property
+// instead of replacing the prototype of `target`.
+function setProp(target: any, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+  } else {
+    target[key] = value;
   }
+}
 
-  // No glob match
-  return undefined;
+// Built-in objects whose data lives in internal slots, not in own enumerable keys.
+// Walking them key by key would turn them into empty or index-keyed plain objects.
+function isOpaqueObject(value: object): boolean {
+  return value instanceof Date || value instanceof RegExp || value instanceof ArrayBuffer || ArrayBuffer.isView(value);
+}
+
+function cloneOpaqueObject(value: object): object {
+  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+  if (value instanceof ArrayBuffer) return value.slice(0);
+  if (value instanceof DataView) {
+    return new DataView(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+  }
+  // Typed arrays (and Buffer): %TypedArray%.prototype.slice copies and keeps the subclass.
+  return Uint8Array.prototype.slice.call(value as Uint8Array);
 }
 
 // Helper function to determine if a path matches a pattern with wildcards
@@ -193,7 +203,6 @@ function isWildcardMatch(pathParts: string[], patternParts: string[], alwyasFull
 }
 
 function findMostSpecificRule(
-  path: string,
   parsedPath: string[],
   rules: { [key: string]: SanitizerMode },
   keyMatchAnyLevel: boolean = true,
@@ -203,8 +212,8 @@ function findMostSpecificRule(
   for (const ruleKey of Object.keys(rules)) {
     const ruleParts = parsePath(ruleKey);
 
-    // Treat single field names (e.g., "key") as "**.key"
-    const normalizedRuleParts = ruleParts.length === 1 ? ["**", ...ruleParts] : ruleParts;
+    // Treat single field names (e.g., "key") as "**.key", unless keyMatchAnyLevel is false
+    const normalizedRuleParts = keyMatchAnyLevel && ruleParts.length === 1 ? ["**", ...ruleParts] : ruleParts;
 
     if (isWildcardMatch(parsedPath, normalizedRuleParts, parsedPath)) {
       const specificity = calculateSpecificity(normalizedRuleParts);
@@ -226,7 +235,7 @@ function calculateSpecificity(patternParts: string[]): number {
   }, 0);
 }
 
-export function sanitize(input: any, options: SanitizeOptions): any {
+export function sanitize(input: any, options: SanitizeOptions = {}): any {
   const {
     rules = {},
     defaultMode = "preserve",
@@ -241,38 +250,32 @@ export function sanitize(input: any, options: SanitizeOptions): any {
   // Prepare lowercased keys for case-insensitive matching if needed
   let randomFieldGeneratorsLower: Record<string, (value: unknown, path: string) => unknown> | undefined;
   if (randomFieldGeneratorsCaseInsensitive) {
-    randomFieldGeneratorsLower = {};
+    randomFieldGeneratorsLower = Object.create(null) as Record<string, (value: unknown, path: string) => unknown>;
     for (const k of Object.keys(randomFieldGenerators)) {
       randomFieldGeneratorsLower[k.toLowerCase()] = randomFieldGenerators[k];
     }
   }
 
   // We DO NOT normalize randomGenerators into randomFieldGenerators for proper precedence
-  // Track objects to detect circular references
-  const seen = new WeakMap<object, any>();
+  // Objects currently being walked (the ancestors of the current node), to detect circular references.
+  // Entries are removed once an object is done, so an object shared by two paths is sanitized per path.
+  const inProgress = new WeakMap<object, any>();
 
   // Helper function to find a matching randomFieldGenerator
   function findMatchingRandomFieldGenerator(
     path: string,
     parsedPath: string[],
   ): ((value: unknown, path: string) => unknown) | undefined {
-    // Exact match first
-    if (randomFieldGenerators[path]) {
+    // Exact match first (own keys only: "constructor", "toString", ... must not hit Object.prototype)
+    if (hasOwn(randomFieldGenerators, path) && randomFieldGenerators[path]) {
       return randomFieldGenerators[path];
     }
 
     // Case-insensitive exact match
-    if (randomFieldGeneratorsCaseInsensitive) {
+    if (randomFieldGeneratorsLower) {
       const lowerPath = path.toLowerCase();
-      if (randomFieldGeneratorsLower && randomFieldGeneratorsLower[lowerPath]) {
+      if (randomFieldGeneratorsLower[lowerPath]) {
         return randomFieldGeneratorsLower[lowerPath];
-      }
-
-      // Try case-insensitive exact match with normalized generators
-      for (const genKey of Object.keys(randomFieldGenerators)) {
-        if (genKey.toLowerCase() === lowerPath) {
-          return randomFieldGenerators[genKey];
-        }
       }
     }
 
@@ -336,22 +339,22 @@ export function sanitize(input: any, options: SanitizeOptions): any {
     return isWildcardMatch(lowerPathParts, lowerPatternParts, lowerFullPath);
   }
 
-  const walk = (obj: any, path: string[] = []): any => {
+  // `arrayMode` is the mode that matched the array itself; its elements fall back to it
+  // (instead of defaultMode) when no rule matches them directly.
+  const walk = (obj: any, path: string[] = [], arrayMode?: SanitizerMode): any => {
     if (obj === null || typeof obj !== "object") return obj;
 
+    // Date, RegExp, Buffer, typed arrays: copy instead of walking their (missing) keys
+    if (isOpaqueObject(obj)) return cloneOpaqueObject(obj);
+
     // Handle circular references
-    if (seen.has(obj)) {
-      return seen.get(obj);
+    if (inProgress.has(obj)) {
+      return inProgress.get(obj);
     }
-
-    const result: any = Array.isArray(obj) ? [] : {};
-
-    // Add to seen objects before recursing
-    seen.set(obj, result);
 
     // Check if this object is an array and has a direct rule for the path
     const currentPath = path.join(".");
-    const isArrayWithDirectRule = Array.isArray(obj) && rules[currentPath] === "random";
+    const isArrayWithDirectRule = Array.isArray(obj) && hasOwn(rules, currentPath) && rules[currentPath] === "random";
 
     // If this array itself has a random rule (not just its elements),
     // apply randomization to the entire array
@@ -359,18 +362,19 @@ export function sanitize(input: any, options: SanitizeOptions): any {
       return randomValue(obj, randomString, randomGenerators);
     }
 
+    const isArray = Array.isArray(obj);
+    const result: any = isArray ? [] : {};
+
+    // Register before recursing so circular references resolve to this result
+    inProgress.set(obj, result);
+
     for (const key of Object.keys(obj)) {
       const fullPath = [...path, key].join(".");
       const parsedPath = parsePath(fullPath);
 
       // Find the most specific rule for this path
-      let mode: SanitizerMode | undefined = findMostSpecificRule(
-        parsedPath.join("."),
-        parsedPath,
-        rules,
-        keyMatchAnyLevel,
-      );
-      if (!mode) mode = defaultMode;
+      let mode: SanitizerMode | undefined = findMostSpecificRule(parsedPath, rules, keyMatchAnyLevel);
+      if (!mode) mode = (isArray && arrayMode) || defaultMode;
       const value = obj[key];
 
       // Find matching field generator
@@ -378,56 +382,63 @@ export function sanitize(input: any, options: SanitizeOptions): any {
 
       // Apply the field generator if found, regardless of mode
       if (fieldGen) {
-        result[key] = fieldGen(value, fullPath);
+        setProp(result, key, fieldGen(value, fullPath));
         continue; // Skip to next field
       }
+
+      const isObject = value !== null && typeof value === "object";
+      const isOpaque = isObject && isOpaqueObject(value);
 
       // Process according to mode if no field generator matched
       switch (mode) {
         case "mask":
-          // Only mask primitives, not objects/arrays
-          if (value !== null && typeof value === "object") {
+          // Only mask primitives (and opaque values like Date), not objects/arrays
+          if (isObject && !isOpaque) {
             // For mask, do not mask objects, just recurse
-            result[key] = walk(value, [...path, key]);
+            setProp(result, key, walk(value, [...path, key], mode));
           } else {
-            result[key] = maskValue(value);
+            setProp(result, key, maskValue(value));
           }
           break;
         case "redact":
           // Redact everything, including objects
-          result[key] = redactString;
+          setProp(result, key, redactString);
           break;
         case "random": {
-          if (value !== null && typeof value === "object") {
+          if (isOpaque) {
+            setProp(result, key, randomValue(value, randomString, randomGenerators));
+          } else if (isObject) {
             // If a random object generator is provided, use it
             if (randomGenerators.object && !Array.isArray(value)) {
               // If randomFieldGenerators are present, apply them to each property
               if (Object.keys(randomFieldGenerators).length > 0) {
                 // Recurse into children and apply randomFieldGenerators to nested fields
-                result[key] = walk(value, [...path, key]);
+                setProp(result, key, walk(value, [...path, key], mode));
               } else {
-                result[key] = randomGenerators.object(value);
+                setProp(result, key, randomGenerators.object(value));
               }
             }
             // If a random array generator is provided, use it
             else if (randomGenerators.array && Array.isArray(value)) {
-              result[key] = randomGenerators.array(value);
+              setProp(result, key, randomGenerators.array(value));
             }
             // Otherwise, recurse into the object/array
             else {
-              result[key] = walk(value, [...path, key]);
+              setProp(result, key, walk(value, [...path, key], mode));
             }
           } else {
             // Apply type-based generators (test expects these to have precedence)
-            result[key] = randomValue(value, randomString, randomGenerators);
+            setProp(result, key, randomValue(value, randomString, randomGenerators));
           }
           break;
         }
         case "preserve":
         default:
-          result[key] = typeof value === "object" ? walk(value, [...path, key]) : value;
+          setProp(result, key, isObject ? walk(value, [...path, key], mode) : value);
       }
     }
+
+    inProgress.delete(obj);
     return result;
   };
 

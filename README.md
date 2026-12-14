@@ -58,7 +58,7 @@ console.log(result);
 // {
 //   user: {
 //     email: "[REDACTED]",
-//     name: "********",
+//     name: "*****", // one "*" per character, at most 8
 //     meta: {
 //       city: "[REDACTED]",
 //       zip: "[REDACTED]"
@@ -88,7 +88,7 @@ console.log(result);
 
 | Option                                 | Type                                                | Default        | Description                                                                                   |
 | -------------------------------------- | --------------------------------------------------- | -------------- | --------------------------------------------------------------------------------------------- |
-| `rules`                                | `{ [key: string]: SanitizerMode }`                  | **required**   | Map of rules. Keys can be dot-paths, globs, key names, partials, or wildcards.                |
+| `rules`                                | `{ [key: string]: SanitizerMode }`                  | `{}`           | Map of rules. Keys can be dot-paths, globs, key names, partials, or wildcards.                |
 | `defaultMode`                          | `"mask" \| "redact" \| "random" \| "preserve"`      | `"preserve"`   | Fallback mode if no rule matches.                                                             |
 | `redactString`                         | `string`                                            | `"[REDACTED]"` | String to use for redacted values.                                                            |
 | `randomString`                         | `string`                                            | `"[random]"`   | String to use for random values (for unknown types).                                          |
@@ -99,7 +99,7 @@ console.log(result);
 
 #### `SanitizerMode`
 
-- `"mask"`: Replace value with asterisks (e.g., `"****"`).
+- `"mask"`: Replace a primitive value with one asterisk per character, at most 8 (e.g., `"Alice"` → `"*****"`). Objects are not masked; their fields are processed by their own rules. Arrays pass the mode on to their elements.
 - `"redact"`: Replace value with `redactString`.
 - `"random"`: Replace value with a random value (see options).
 - `"preserve"`: Leave value unchanged.
@@ -116,7 +116,7 @@ const rules = {
   age: "random",
   "user.name": "random",
   "meta.score": "random",
-  "*.token": "random",
+  "**.token": "random",
 };
 
 const randomGenerators = {
@@ -129,10 +129,10 @@ const randomGenerators = {
 
 const randomFieldGenerators = {
   password: () => "XXX",
-  "*.name": () => "ANON",
+  "**.name": () => "ANON",
   "user.surname": () => "SURNAME",
   "meta.score": () => "SCORE",
-  "*.token": () => "ANY_TOKEN",
+  "**.token": () => "ANY_TOKEN",
 };
 
 const input = {
@@ -195,7 +195,7 @@ console.log(result);
 - `"user.*"`: Matches any direct child of `user`
 - `"user.**"`: Matches any nested field under `user`
 - `"email"`: Matches any key named `email` (at any level, unless `keyMatchAnyLevel: false`)
-- `"*.key"`: Matches any key one level deep with the name `key`
+- `"*.key"`: Matches only the top-level key `key` (use `"**.key"` or `"key"` for any level)
 - `"**.key"`: Matches any key at any level with the name `key`
 
 ### Bracket Notation
@@ -222,7 +222,7 @@ const randomFieldGenerators = {
 const input = { a: 1, b: 2, c: 3 };
 const rules = { a: "preserve" };
 const result = sanitize(input, { rules, defaultMode: "mask" });
-// { a: 1, b: "********", c: "********" }
+// { a: 1, b: "*", c: "*" }
 ```
 
 ### Redact all nested fields under a key
@@ -243,12 +243,13 @@ const result = sanitize(input, { rules });
 ### Use custom random string for all randoms
 
 ```typescript
-const input = { foo: "bar", arr: [1, 2, 3] };
-const rules = { foo: "random", arr: "random" };
+const input = { foo: "bar", arr: [1, 2, 3], list: [{ a: 1 }] };
+const rules = { foo: "random", arr: "random", list: "random" };
 const result = sanitize(input, { rules, randomString: "<RANDOM>" });
 // {
 //   foo: "abc123", // random string
-//   arr: [2145, 8721, 3019] // random numbers
+//   arr: [2145, 8721, 3019], // random numbers
+//   list: ["<RANDOM>"] // objects inside a randomized array become randomString
 // }
 ```
 

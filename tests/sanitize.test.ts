@@ -29,7 +29,7 @@ describe("sanitize", () => {
     // Act
     const result = sanitize(input, { rules, keyMatchAnyLevel: false });
     // Assert
-    expect(result).toEqual({ name: "[REDACTED]", user: { email: "a@b.com", name: "[REDACTED]" } });
+    expect(result).toEqual({ name: "[REDACTED]", user: { email: "a@b.com", name: "John" } });
   });
 
   test("user.* matches one level deep", () => {
